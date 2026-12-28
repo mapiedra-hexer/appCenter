@@ -1,55 +1,70 @@
-const { ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 
-// Este preload corre en un mundo aislado (contextIsolation): no puede tocar
-// window.Notification de la página. La captura de notificaciones la hace el
-// bridge inyectado en el mundo principal desde renderer.js, que comunica con
-// este script vía window.postMessage. Aquí solo se releva al host y se
-// reenvían los atajos Alt+scroll / Alt+flechas.
+// Este preload corre en un mundo aislado (contextIsolation) en cada webview y en
+// sus iframes. El bridge de notificaciones se ejecuta en el mundo de la página,
+// antes que sus propios scripts, y avisa a main.js de lo que ocurre.
 
-let currentAppId = null;
-const pendingNotifications = [];
+function installNotificationBridge(send) {
+    const getPayload = (title, options) => ({
+        title: String(title),
+        body: options && options.body ? String(options.body) : '',
+        tag: options && options.tag ? String(options.tag) : '',
+        silent: Boolean(options && options.silent)
+    });
 
-function sendAppNotification(notification = {}) {
-    if (!currentAppId) {
-        pendingNotifications.push(notification);
-        return;
+    // new Notification(): Electron ya la muestra; solo se avisa de que ha
+    // salido y de su clic, para poder activar la app correspondiente.
+    const OriginalNotification = window.Notification;
+    if (typeof OriginalNotification === 'function') {
+        window.Notification = class Notification extends OriginalNotification {
+            constructor(title, options) {
+                super(title, options);
+
+                if (OriginalNotification.permission === 'granted') {
+                    send({ type: 'shown', ...getPayload(title, options) });
+                    this.addEventListener('click', () => send({ type: 'click' }));
+                }
+            }
+        };
     }
 
-    ipcRenderer.sendToHost('appcenter-notification', {
-        appId: currentAppId,
-        title: notification.title || '',
-        body: notification.body || '',
-        tag: notification.tag || '',
-        nativeShown: notification.nativeShown === true
+    // registration.showNotification(): Electron la descarta en silencio, así que
+    // la muestra main.js. Sin permiso, la original rechaza la promesa.
+    const registrationPrototype = window.ServiceWorkerRegistration && window.ServiceWorkerRegistration.prototype;
+    if (registrationPrototype && typeof registrationPrototype.showNotification === 'function') {
+        const originalShowNotification = registrationPrototype.showNotification;
+        registrationPrototype.showNotification = function showNotification(title, options) {
+            if (!OriginalNotification || OriginalNotification.permission !== 'granted') {
+                return originalShowNotification.apply(this, arguments);
+            }
+
+            send({ type: 'show', ...getPayload(title, options) });
+            return Promise.resolve();
+        };
+    }
+
+    // setAppBadge(): cuántos pendientes hay. Sin número, la web solo pide un punto.
+    const navigatorPrototype = Object.getPrototypeOf(window.navigator);
+    const defineBadgeMethod = (name, method) => Object.defineProperty(navigatorPrototype, name, {
+        configurable: true,
+        writable: true,
+        value: method
+    });
+    defineBadgeMethod('setAppBadge', (contents) => {
+        const count = Number(contents) || 0;
+        send({ type: 'badge', pending: contents === undefined || count > 0, count, focused: document.hasFocus() });
+        return Promise.resolve();
+    });
+    defineBadgeMethod('clearAppBadge', () => {
+        send({ type: 'badge', pending: false, count: 0, focused: document.hasFocus() });
+        return Promise.resolve();
     });
 }
 
-function flushPendingNotifications() {
-    if (!currentAppId || pendingNotifications.length === 0) {
-        return;
-    }
-
-    const notificationsToSend = pendingNotifications.splice(0);
-    notificationsToSend.forEach(sendAppNotification);
-}
-
-ipcRenderer.on('set-app-id', (event, appId) => {
-    currentAppId = appId || null;
-    flushPendingNotifications();
+contextBridge.executeInMainWorld({
+    func: installNotificationBridge,
+    args: [(message) => ipcRenderer.send('web-notification', message)]
 });
-
-window.addEventListener('message', (event) => {
-    if (event.source !== window) {
-        return;
-    }
-
-    const data = event.data;
-    if (!data || data.source !== 'appcenter-page-bridge' || data.type !== 'notification') {
-        return;
-    }
-
-    sendAppNotification(data.notification || {});
-}, true);
 
 window.addEventListener('wheel', (event) => {
     if (!event.altKey) {

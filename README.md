@@ -1,6 +1,6 @@
 # AppCenter
 
-Hub centralizado de aplicaciones web embebidas con Electron. Permite integrar en una sola ventana Gmail, Google Calendar, WhatsApp, ClickUp, Holded, HubSpot, Dobuss ERP y cualquier app web personalizada, con modo concentración.
+Hub centralizado de aplicaciones web embebidas con Electron. Permite integrar en una sola ventana Gmail, Google Calendar, WhatsApp, ClickUp, Holded, HubSpot, Dobuss ERP y cualquier app web personalizada, con notificaciones, modo concentración y ahorro de memoria por app.
 
 ---
 
@@ -140,14 +140,15 @@ Ese comando modifica y prepara `package.json` y `package-lock.json`, igual que e
 
 ```
 appcenter/
-├── main.js              # Proceso principal de Electron (IPC, ventanas)
+├── main.js              # Proceso principal de Electron (IPC, ventanas, notificaciones, memoria)
 ├── store.js             # Persistencia JSON local (configuración de apps y focus mode)
 ├── package.json         # Configuración del proyecto y de electron-builder
 ├── src/
 │   ├── index.html       # UI principal (sidebar + settings + webviews)
 │   ├── style.css        # Estilos de la interfaz
-│   ├── renderer.js      # Lógica de UI con jQuery (gestión de apps, drag & drop)
-│   ├── preload.js       # Script inyectado en cada webview (atajos de navegación)
+│   ├── renderer.js      # Lógica de UI con jQuery (gestión de apps, drag & drop, modo dormir)
+│   ├── preload.js       # Script inyectado en cada webview y sus iframes (notificaciones y atajos)
+│   ├── sw-preload.js    # Script inyectado en los service workers de las webs (notificaciones)
 │   └── assets/
 │       ├── icons/       # Iconos PNG de las apps del catálogo
 │       └── js/
@@ -162,7 +163,47 @@ appcenter/
 - **Catálogo predefinido**: Gmail, Google Chat, Google Meet, Google Calendar, WhatsApp, Telegram, Holded, HubSpot, ClickUp, Dobuss ERP
 - **Apps personalizadas**: añade cualquier URL con nombre e icono opcional (PNG propio)
 - **Modo Concentración**: al activarlo, silencia el audio de las webviews hasta que se desactive o venza el temporizador
+- **Notificaciones**: punto rojo en la barra lateral y aviso del sistema que, al pulsarlo, abre la app correspondiente
+- **Modo dormir por app**: descarga las apps que no usas para ahorrar memoria
 - **Popups y logins externos**: los `window.open()` y target=_blank se abren en el navegador del sistema
+
+---
+
+## Notificaciones
+
+Las webs pueden avisar por tres vías:
+
+| Vía | Quién muestra el aviso |
+|---|---|
+| `new Notification()` | Electron, de forma nativa |
+| `registration.showNotification()`, desde la página o desde su service worker | `main.js`, porque Electron las descarta en silencio |
+| Push (servidor → navegador) | Nadie: Electron no lo soporta |
+
+`setAppBadge()` y el contador del título solo encienden el punto rojo. La excepción es ClickUp, que solo avisa por push: AppCenter muestra «Tienes N notificaciones pendientes» cuando sube su contador, sin el texto del mensaje. Para añadir otra web así, incluye su dominio en `PUSH_ONLY_HOSTS`, en `main.js`.
+
+Límites:
+
+- AppCenter tiene que estar abierto o minimizado: al cerrar la ventana, la app termina.
+- Cada web debe tener activadas sus propias notificaciones. En Gmail están en Configuración → General → Notificaciones de escritorio.
+- En Windows, los avisos requieren el acceso directo del menú Inicio que crea el instalador. La versión portable no lo crea.
+- Con el modo concentración activo, los avisos salen sin sonido.
+
+Para saber qué vía usa cada web, arranca con esta traza, que no registra el contenido de los mensajes:
+
+```powershell
+$env:APPCENTER_DEBUG_NOTIFICATIONS="1"; npm start
+```
+
+---
+
+## Memoria y modo dormir
+
+Casi toda la memoria la consumen las webs abiertas, no AppCenter. En Ajustes se ve la memoria aproximada de cada app y se elige su modo:
+
+- **Activa** (por defecto): se carga al arrancar y sigue cargada, así que siempre notifica.
+- **Duerme**: se carga al abrirla y se descarga tras 30 minutos sin usarla. Al volver, recupera la misma página y la sesión. **Mientras duerme no notifica.**
+
+Una app en modo «Duerme» sigue despierta si es la que está en uso, si reproduce audio, si tiene pestañas internas abiertas o si la web avisa de cambios sin guardar. Si la web no avisa de esos cambios, lo que estuviera a medio escribir se pierde.
 
 ---
 

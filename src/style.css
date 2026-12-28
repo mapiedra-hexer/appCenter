@@ -63,6 +63,10 @@ body {
     pointer-events: none;
 }
 
+.app-icon.asleep img {
+    opacity: 0.4;
+}
+
 .app-icon:hover {
     background-color: #4b5563;
     border-radius: 8px;
@@ -496,6 +500,21 @@ select:focus {
 .btn-toggle-app { color: #10b981; }
 .btn-toggle-app.inactive { color: #9ca3af; }
 .btn-delete-app { color: #ef4444; }
+.settings-help {
+    color: #6b7280;
+    font-size: 13px;
+    line-height: 1.5;
+    margin-bottom: 0.75rem;
+}
+#memory-total {
+    display: block;
+    font-weight: 600;
+}
+.app-memory {
+    color: #6b7280;
+    font-size: 12px;
+}
+.btn-toggle-sleep,
 .btn-toggle-link-mode {
     align-items: center;
     color: #2563eb;
@@ -503,6 +522,7 @@ select:focus {
     gap: 4px;
     min-width: 82px;
 }
+.btn-toggle-sleep.sleeps,
 .btn-toggle-link-mode.external {
     color: #7c3aed;
 }

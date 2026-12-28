@@ -10,7 +10,15 @@ const shortcutRegisteredContents = new Set();
 const popupReturnRegisteredContents = new Set();
 const appIdByWebContentsId = new Map();
 const popupTabMetaByWebContentsId = new Map();
-const shownAppNotificationKeys = new Set();
+const watchedServiceWorkers = new WeakSet();
+const activeNotifications = new Map();
+const MAX_ACTIVE_NOTIFICATIONS = 50;
+const recentNotificationTimes = new Map();
+const REPEATED_NOTIFICATION_WINDOW_MS = 3000;
+// Estas webs solo avisan por push, que Electron no admite: se avisa cuando sube
+// el contador de pendientes que publican con setAppBadge().
+const PUSH_ONLY_HOSTS = new Set(['app.clickup.com']);
+const badgeCountByAppId = new Map();
 let systemBadgeClearTimer = null;
 app.setName(APP_NAME);
 
@@ -585,13 +593,69 @@ function getAppDefinitionById(appId) {
   return apps.find(appDef => appDef.id === appId) || null;
 }
 
-function showAppCenterNotification({ appId, title, body }) {
+// Un service worker no pertenece a ninguna webview: se busca la app por su scope.
+// Gmail y Google Chat pueden compartir dominio, por eso manda la ruta completa.
+function resolveAppIdForUrl(url) {
+  const host = getUrlHost(url);
+  if (!host) {
+    return null;
+  }
+
+  const definitions = (store.get('apps') || [])
+    .filter(appDef => appDef.enabled && isHttpOrHttpsUrl(appDef.url))
+    .map(appDef => ({ appId: appDef.id, url: new URL(appDef.url).href }));
+  const pages = [];
+  for (const [contentsId, appId] of appIdByWebContentsId) {
+    const contents = webContents.fromId(contentsId);
+    if (contents && !contents.isDestroyed()) {
+      pages.push({ appId, url: contents.getURL(), frames: contents.mainFrame.framesInSubtree });
+    }
+  }
+
+  const hasAppHost = ({ appId }) => definitions.some(item => item.appId === appId && getUrlHost(item.url) === host);
+  const pagesInScope = pages.filter(page => page.url.startsWith(url));
+  const match = pagesInScope.find(hasAppHost)
+    || pagesInScope[0]
+    || definitions.find(item => item.url.startsWith(url))
+    || pages.find(page => page.frames.some(frame => frame.url.startsWith(url)))
+    || definitions.find(item => getUrlHost(item.url) === host)
+    || pages.find(page => getUrlHost(page.url) === host);
+
+  return match ? match.appId : null;
+}
+
+// Traza opcional para diagnosticar qué vía usa cada web. Nunca incluye el contenido.
+function traceNotification(appId, source, result) {
+  if (process.env.APPCENTER_DEBUG_NOTIFICATIONS === '1') {
+    console.log(`[Notificaciones] app=${appId || 'desconocida'} via=${source} resultado=${result}`);
+  }
+}
+
+function openAppFromNotification(appId) {
+  clearSystemNotificationBadge();
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+
+  if (appId) {
+    mainWindow.webContents.send('activate-app', { appId });
+  }
+}
+
+function showAppCenterNotification({ appId, title, body, tag, silent, sourceUrl }) {
   if (!Notification.isSupported()) {
     return;
   }
 
   const appDef = getAppDefinitionById(appId);
-  const appName = appDef && appDef.name ? appDef.name : 'Aplicación';
+  const appName = appDef && appDef.name ? appDef.name : getUrlHost(sourceUrl) || 'Aplicación';
   const notificationTitle = title && title !== appName
     ? `${appName}: ${title}`
     : appName;
@@ -601,49 +665,66 @@ function showAppCenterNotification({ appId, title, body }) {
     title: notificationTitle,
     body: notificationBody,
     icon: getAppIconPath('png'),
-    silent: false
+    silent: silent || isFocusModeActive()
   });
 
-  notification.on('show', clearSystemNotificationBadge);
-  notification.on('close', clearSystemNotificationBadge);
-  notification.on('click', () => {
-    clearSystemNotificationBadge();
-    clearShownAppNotifications(appId);
+  // Con el mismo tag, el aviso nuevo sustituye al anterior.
+  const notificationKey = tag ? `${appId}\n${tag}` : Symbol(appId || 'app');
+  const previousNotification = activeNotifications.get(notificationKey);
+  if (previousNotification) {
+    activeNotifications.delete(notificationKey);
+    previousNotification.close();
+  }
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-
-      if (appId) {
-        mainWindow.webContents.send('activate-app', { appId });
-      }
+  // Sin una referencia viva, el recolector de basura se lleva el evento click.
+  activeNotifications.set(notificationKey, notification);
+  if (activeNotifications.size > MAX_ACTIVE_NOTIFICATIONS) {
+    activeNotifications.delete(activeNotifications.keys().next().value);
+  }
+  const releaseNotification = () => {
+    if (activeNotifications.get(notificationKey) === notification) {
+      activeNotifications.delete(notificationKey);
     }
+  };
+
+  notification.on('show', clearSystemNotificationBadge);
+  notification.on('close', (details) => {
+    clearSystemNotificationBadge();
+
+    // Si caduca, Windows la guarda en el centro de notificaciones y aún se puede pulsar.
+    if (!details || details.reason !== 'timedOut') {
+      releaseNotification();
+    }
+  });
+  notification.on('failed', (event, error) => {
+    console.error(`[Notificaciones] Windows rechazó un aviso de ${appName}:`, error);
+    releaseNotification();
+  });
+  notification.on('click', () => {
+    releaseNotification();
+    openAppFromNotification(appId);
   });
 
   notification.show();
   clearSystemNotificationBadge();
 }
 
-function getAppNotificationKey({ appId, title, body, tag }) {
-  return [
-    appId || '',
-    String(title || '').trim(),
-    String(body || '').trim(),
-    String(tag || '').trim()
-  ].join('\n');
-}
-
-function clearShownAppNotifications(appId) {
-  if (!appId) {
-    return;
-  }
-
-  const prefix = `${appId}\n`;
-  for (const key of Array.from(shownAppNotificationKeys)) {
-    if (key.startsWith(prefix)) {
-      shownAppNotificationKeys.delete(key);
+// Algunas webs lanzan el mismo aviso por dos vías a la vez: solo se muestra uno.
+function isRepeatedNotification({ appId, title, body, tag }) {
+  const now = Date.now();
+  for (const [key, time] of recentNotificationTimes) {
+    if (now - time > REPEATED_NOTIFICATION_WINDOW_MS) {
+      recentNotificationTimes.delete(key);
     }
   }
+
+  const notificationKey = [appId || '', title, body, tag].join('\n');
+  if (recentNotificationTimes.has(notificationKey)) {
+    return true;
+  }
+
+  recentNotificationTimes.set(notificationKey, now);
+  return false;
 }
 
 function markRendererAppNotification(appId) {
@@ -654,17 +735,106 @@ function markRendererAppNotification(appId) {
   mainWindow.webContents.send('mark-app-notification', { appId });
 }
 
-function handleAppNotification(notification = {}) {
-  markRendererAppNotification(notification.appId);
-  if (notification.nativeShown !== true) {
-    const notificationKey = getAppNotificationKey(notification);
-    if (shownAppNotificationKeys.has(notificationKey)) {
+function notifyBadgeIncrease({ appId, message, source, sourceUrl }) {
+  if (!appId || !PUSH_ONLY_HOSTS.has(getUrlHost(sourceUrl))) {
+    return;
+  }
+
+  const count = Number(message.count) || 0;
+  const previousCount = badgeCountByAppId.get(appId);
+  badgeCountByAppId.set(appId, count);
+
+  // El primer valor son los pendientes que ya había al abrir la app.
+  if (previousCount === undefined || count <= previousCount || message.focused === true) {
+    return;
+  }
+
+  showAppCenterNotification({
+    appId,
+    title: '',
+    body: count === 1 ? 'Tienes 1 notificación pendiente' : `Tienes ${count} notificaciones pendientes`,
+    tag: 'pendientes',
+    silent: false,
+    sourceUrl
+  });
+  traceNotification(appId, `${source}:contador`, 'mostrada por AppCenter');
+}
+
+function handleWebNotification({ appId, message, source, sourceUrl }) {
+  if (!message || typeof message !== 'object') {
+    return;
+  }
+
+  if (message.type === 'click') {
+    openAppFromNotification(appId);
+    return;
+  }
+
+  if (message.type === 'badge') {
+    if (appId && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app-badge-changed', { appId, pending: message.pending === true });
+    }
+    traceNotification(appId, `${source}:badge`, message.pending === true ? 'pendientes' : 'sin pendientes');
+    notifyBadgeIncrease({ appId, message, source, sourceUrl });
+    return;
+  }
+
+  if (message.type !== 'show' && message.type !== 'shown') {
+    return;
+  }
+
+  const notification = {
+    appId,
+    title: String(message.title || '').trim(),
+    body: String(message.body || '').trim(),
+    tag: String(message.tag || '').trim(),
+    silent: message.silent === true,
+    sourceUrl
+  };
+  const isRepeated = isRepeatedNotification(notification);
+  markRendererAppNotification(appId);
+
+  if (message.type === 'shown') {
+    traceNotification(appId, source, 'mostrada por la web');
+    return;
+  }
+
+  if (isRepeated) {
+    traceNotification(appId, source, 'repetida, omitida');
+    return;
+  }
+
+  showAppCenterNotification(notification);
+  traceNotification(appId, source, 'mostrada por AppCenter');
+}
+
+function watchServiceWorkerNotifications(electronSession) {
+  electronSession.registerPreloadScript({
+    type: 'service-worker',
+    filePath: path.join(__dirname, 'src', 'sw-preload.js')
+  });
+
+  electronSession.serviceWorkers.on('running-status-changed', ({ versionId, runningStatus }) => {
+    if (runningStatus !== 'starting') {
       return;
     }
 
-    shownAppNotificationKeys.add(notificationKey);
-    showAppCenterNotification(notification);
-  }
+    const worker = electronSession.serviceWorkers.getWorkerFromVersionID(versionId);
+    if (!worker || watchedServiceWorkers.has(worker)) {
+      return;
+    }
+
+    const scope = worker.scope;
+    watchedServiceWorkers.add(worker);
+    worker.ipc.on('web-notification', (event, message) => {
+      handleWebNotification({
+        appId: resolveAppIdForUrl(scope),
+        message,
+        source: 'service-worker',
+        sourceUrl: scope
+      });
+    });
+  });
 }
 
 function configureNotificationPermissions(electronSession) {
@@ -801,6 +971,12 @@ function createWindow () {
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
   setupKeyboardShortcuts(mainWindow.webContents);
 
+  // Carga el preload también en los iframes de las webs (Google Chat avisa desde ahí).
+  // Como atributo del webview no sirve: Electron lo iguala al valor de esta ventana.
+  mainWindow.webContents.on('will-attach-webview', (event, webPreferences) => {
+    webPreferences.nodeIntegrationInSubFrames = true;
+  });
+
   mainWindow.on('close', saveWindowState);
   mainWindow.on('focus', clearSystemNotificationBadge);
   mainWindow.on('show', clearSystemNotificationBadge);
@@ -854,6 +1030,7 @@ app.whenReady().then(() => {
   app.userAgentFallback = chromeCompatibleUserAgent;
   session.defaultSession.setUserAgent(chromeCompatibleUserAgent);
   configureNotificationPermissions(session.defaultSession);
+  watchServiceWorkerNotifications(session.defaultSession);
 
   // Interceptar intentos de abrir nueva ventana (popups, OAuth, target=_blank, window.open...)
   // desde cualquier webContents de la app, incluyendo webviews internos
@@ -881,7 +1058,10 @@ app.on('window-all-closed', function () {
 ipcMain.on('setup-webview-handlers', (event, { wvContentsId, appId, isPopupTab = false, openerContentsId = null }) => {
   const contents = webContents.fromId(wvContentsId);
   if (contents && appId) {
-    appIdByWebContentsId.set(contents.id, appId);
+    if (!appIdByWebContentsId.has(wvContentsId)) {
+      contents.once('destroyed', () => appIdByWebContentsId.delete(wvContentsId));
+    }
+    appIdByWebContentsId.set(wvContentsId, appId);
     if (isPopupTab && openerContentsId) {
       const existingMeta = popupTabMetaByWebContentsId.get(contents.id);
       popupTabMetaByWebContentsId.set(contents.id, {
@@ -898,12 +1078,14 @@ ipcMain.on('setup-webview-handlers', (event, { wvContentsId, appId, isPopupTab =
   setupInternalTabReturnToOpener(contents);
 });
 
-ipcMain.on('app-notification', (event, notification) => {
-  handleAppNotification(notification || {});
-});
-
-ipcMain.on('clear-app-notification', (event, { appId } = {}) => {
-  clearShownAppNotifications(appId);
+ipcMain.on('web-notification', (event, message) => {
+  const sourceUrl = event.sender.getURL();
+  handleWebNotification({
+    appId: appIdByWebContentsId.get(event.sender.id) || resolveAppIdForUrl(sourceUrl),
+    message,
+    source: 'pagina',
+    sourceUrl
+  });
 });
 
 ipcMain.handle('updater:check', async () => {
@@ -931,6 +1113,88 @@ ipcMain.handle('app:get-info', () => ({
   arch: process.arch,
   packaged: app.isPackaged
 }));
+
+// Memoria aproximada por app. Cada web puede usar varios procesos (iframes) y dos
+// apps del mismo dominio pueden compartir uno: esa parte se devuelve aparte.
+function getMemoryUsage() {
+  const megabytesByPid = new Map(app.getAppMetrics().map(({ pid, memory }) => (
+    [pid, (memory.privateBytes || memory.workingSetSize) / 1024]
+  )));
+  const appIdsByPid = new Map();
+
+  for (const [contentsId, appId] of appIdByWebContentsId) {
+    const contents = webContents.fromId(contentsId);
+    if (!contents || contents.isDestroyed()) {
+      continue;
+    }
+
+    for (const frame of contents.mainFrame.framesInSubtree) {
+      const appIds = appIdsByPid.get(frame.osProcessId) || new Set();
+      appIdsByPid.set(frame.osProcessId, appIds.add(appId));
+    }
+  }
+
+  const apps = {};
+  for (const [pid, appIds] of appIdsByPid) {
+    for (const appId of appIds) {
+      const usage = apps[appId] || { megabytes: 0, sharedMegabytes: 0, sharedWith: [] };
+      if (appIds.size === 1) {
+        usage.megabytes += megabytesByPid.get(pid) || 0;
+      } else {
+        usage.sharedMegabytes += megabytesByPid.get(pid) || 0;
+        usage.sharedWith = Array.from(new Set([...usage.sharedWith, ...appIds])).filter(id => id !== appId);
+      }
+      apps[appId] = usage;
+    }
+  }
+
+  return {
+    apps,
+    totalMegabytes: Array.from(megabytesByPid.values()).reduce((total, megabytes) => total + megabytes, 0)
+  };
+}
+
+ipcMain.handle('app:get-memory', () => getMemoryUsage());
+
+const UNLOAD_TIMEOUT_MS = 3000;
+
+// Descarga una web navegando a about:blank, que respeta su beforeunload: si avisa
+// de cambios sin guardar, sigue intacta y devuelve false. contents.close() con
+// waitForBeforeUnload no sirve aquí, porque destruye el webview igualmente.
+function unloadWebContents(contents) {
+  if (!contents || contents.isDestroyed()) {
+    return Promise.resolve(true);
+  }
+
+  return new Promise((resolve) => {
+    const finish = (unloaded) => {
+      clearTimeout(timeout);
+      contents.off('will-prevent-unload', handlePrevented);
+      contents.off('did-navigate', handleNavigated);
+      contents.off('destroyed', handleDestroyed);
+      resolve(unloaded);
+    };
+    const handlePrevented = () => finish(false);
+    const handleNavigated = (event, url) => {
+      if (url === 'about:blank') {
+        finish(true);
+      }
+    };
+    const handleDestroyed = () => finish(true);
+    const timeout = setTimeout(() => {
+      contents.stop();
+      finish(false);
+    }, UNLOAD_TIMEOUT_MS);
+
+    contents.on('will-prevent-unload', handlePrevented);
+    contents.on('did-navigate', handleNavigated);
+    contents.on('destroyed', handleDestroyed);
+    // El resultado lo dan los eventos; la promesa se rechaza si la web lo impide.
+    contents.loadURL('about:blank').catch(() => {});
+  });
+}
+
+ipcMain.handle('app:unload-webview', (event, { contentsId }) => unloadWebContents(webContents.fromId(contentsId)));
 
 // IPC: Configuración
 ipcMain.handle('get-config', () => store.get('apps'));

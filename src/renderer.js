@@ -8,104 +8,10 @@ const defaultLinkOpenMode = 'external';
 const internalTabsByApp = {};
 const activeTabByApp = {};
 const notifiedApps = new Set();
-const pageNotificationBridgeScript = `
-(() => {
-    if (window.__appcenterNotificationBridgeInstalled) {
-        return;
-    }
-
-    Object.defineProperty(window, '__appcenterNotificationBridgeInstalled', {
-        configurable: true,
-        value: true
-    });
-
-    const postNotification = (notification = {}) => {
-        window.postMessage({
-            source: 'appcenter-page-bridge',
-            type: 'notification',
-            notification
-        }, '*');
-    };
-
-    const getNotificationPayload = (title, options = {}, nativeShown = false) => ({
-        title: String(title || ''),
-        body: options && options.body ? String(options.body) : '',
-        tag: options && options.tag ? String(options.tag) : '',
-        nativeShown
-    });
-
-    const OriginalNotification = window.Notification;
-    if (typeof OriginalNotification === 'function') {
-        const WrappedNotification = function(title, options) {
-            postNotification(getNotificationPayload(title, options, true));
-            return new OriginalNotification(title, options);
-        };
-
-        try {
-            Object.setPrototypeOf(WrappedNotification, OriginalNotification);
-        } catch (error) {}
-
-        WrappedNotification.prototype = OriginalNotification.prototype;
-        Object.defineProperty(WrappedNotification, 'permission', {
-            configurable: true,
-            get: () => OriginalNotification.permission
-        });
-        WrappedNotification.requestPermission = (...args) => OriginalNotification.requestPermission.apply(OriginalNotification, args);
-        WrappedNotification.maxActions = OriginalNotification.maxActions || 0;
-
-        Object.defineProperty(window, 'Notification', {
-            configurable: true,
-            writable: true,
-            value: WrappedNotification
-        });
-    }
-
-    if (window.ServiceWorkerRegistration && window.ServiceWorkerRegistration.prototype) {
-        const swPrototype = window.ServiceWorkerRegistration.prototype;
-        const originalShowNotification = swPrototype.showNotification;
-        if (typeof originalShowNotification === 'function' && !originalShowNotification.__appcenterWrapped) {
-            const wrappedShowNotification = function(title, options) {
-                postNotification(getNotificationPayload(title, options, true));
-                return originalShowNotification.apply(this, arguments);
-            };
-            wrappedShowNotification.__appcenterWrapped = true;
-            swPrototype.showNotification = wrappedShowNotification;
-        }
-    }
-
-    const patchBadgeTarget = (target) => {
-        if (!target || target.__appcenterBadgeBridgeInstalled) {
-            return;
-        }
-
-        Object.defineProperty(target, '__appcenterBadgeBridgeInstalled', {
-            configurable: true,
-            value: true
-        });
-
-        const originalSetAppBadge = target.setAppBadge;
-        Object.defineProperty(target, 'setAppBadge', {
-            configurable: true,
-            writable: true,
-            value: function(contents) {
-                const badgeValue = Number(contents);
-                if (contents === undefined || !Number.isFinite(badgeValue) || badgeValue > 0) {
-                    postNotification({ nativeShown: false });
-                }
-
-                if (typeof originalSetAppBadge === 'function') {
-                    return originalSetAppBadge.apply(this, arguments);
-                }
-
-                return Promise.resolve();
-            }
-        });
-    };
-
-    patchBadgeTarget(window.navigator);
-    patchBadgeTarget(Object.getPrototypeOf(window.navigator));
-})();
-`;
+const lastUsedAtByApp = {};
+const SLEEP_AFTER_MS = 30 * 60 * 1000;
+const SLEEP_CHECK_INTERVAL_MS = 60 * 1000;
+const MEMORY_REFRESH_INTERVAL_MS = 5 * 1000;
 let focusModeState = { active: false, endTime: null };
 let focusCountdownTimer = null;
 let nextInternalTabId = 1;
@@ -121,6 +27,8 @@ $(document).ready(async function() {
 
     renderDashboard();
     activateInitialView();
+    setInterval(sleepIdleApps, SLEEP_CHECK_INTERVAL_MS);
+    setInterval(refreshMemoryUsage, MEMORY_REFRESH_INTERVAL_MS);
 
     // 2. Eventos de la UI Principal (Gestión)
     
@@ -267,6 +175,15 @@ $(document).ready(async function() {
         }
     });
 
+    // Elegir si una app sigue siempre cargada o se descarga cuando no se usa.
+    $('#active-apps-list').on('click', '.btn-toggle-sleep', function() {
+        const app = currentApps.find(a => a.id === $(this).data('id'));
+        if (app) {
+            app.sleepWhenIdle = !app.sleepWhenIdle;
+            saveAndRender();
+        }
+    });
+
     // Eliminar App
     $('#active-apps-list').on('click', '.btn-delete-app', function() {
         if(confirm("¿Seguro que deseas eliminar esta aplicación?")) {
@@ -353,6 +270,14 @@ $(document).ready(async function() {
 
     ipcRenderer.on('mark-app-notification', (event, { appId }) => {
         markAppNotified(appId);
+    });
+
+    ipcRenderer.on('app-badge-changed', (event, { appId, pending }) => {
+        if (!pending) {
+            clearAppNotification(appId);
+        } else if ($('.app-icon.active').data('id') !== appId) {
+            markAppNotified(appId);
+        }
     });
 
     ipcRenderer.on('show-settings', () => {
@@ -550,6 +475,108 @@ function showSettings() {
     $('#internal-tabs-bar').prop('hidden', true).empty();
     $('#view-settings').addClass('active-view');
     $('.app-icon.active').removeClass('active');
+    refreshMemoryUsage();
+}
+
+function formatMegabytes(megabytes) {
+    return `${Math.round(megabytes).toLocaleString('es-ES')} MB`;
+}
+
+function getMemoryLabel(app, usage) {
+    if (!app.enabled) {
+        return '';
+    }
+
+    if (!usage) {
+        return document.querySelector(getTabSelector(app.id, 'main')) ? '' : 'Dormida';
+    }
+
+    if (usage.sharedMegabytes === 0) {
+        return formatMegabytes(usage.megabytes);
+    }
+
+    const sharedNames = usage.sharedWith
+        .map(id => currentApps.find(item => item.id === id))
+        .filter(Boolean)
+        .map(item => item.name)
+        .join(', ');
+    const sharedLabel = `${formatMegabytes(usage.sharedMegabytes)} compartidos con ${sharedNames}`;
+    return usage.megabytes > 0 ? `${formatMegabytes(usage.megabytes)} + ${sharedLabel}` : sharedLabel;
+}
+
+async function refreshMemoryUsage() {
+    if (document.hidden || !$('#view-settings').hasClass('active-view')) {
+        return;
+    }
+
+    const { apps, totalMegabytes } = await ipcRenderer.invoke('app:get-memory');
+    $('#memory-total').text(`Memoria aproximada de AppCenter: ${formatMegabytes(totalMegabytes)}`);
+    currentApps.forEach((app) => {
+        $(`.app-memory[data-id="${app.id}"]`).text(getMemoryLabel(app, apps[app.id]));
+    });
+}
+
+function updateAppSleepState(appId) {
+    const isAsleep = !document.querySelector(getTabSelector(appId, 'main'));
+    const $icon = $(`.app-icon[data-id="${appId}"]`);
+    $icon.toggleClass('asleep', isAsleep);
+    $icon.attr('title', `${$icon.attr('data-label')}${isAsleep ? ' · Dormida' : ''}`);
+}
+
+async function sleepIdleApps(now = Date.now()) {
+    const activeAppId = $('.app-icon.active').data('id');
+    if (activeAppId) {
+        lastUsedAtByApp[activeAppId] = now;
+    }
+
+    const idleApps = getEnabledApps().filter(app => app.sleepWhenIdle
+        && app.id !== activeAppId
+        && now - (lastUsedAtByApp[app.id] || 0) >= SLEEP_AFTER_MS);
+
+    for (const app of idleApps) {
+        await sleepApp(app);
+    }
+}
+
+async function sleepApp(app) {
+    const webview = document.querySelector(getTabSelector(app.id, 'main'));
+    const tabs = ensureAppTabs(app);
+    if (!webview || tabs.length > 1) {
+        return;
+    }
+
+    let url;
+    let contentsId;
+    try {
+        if (webview.isCurrentlyAudible()) {
+            return;
+        }
+
+        url = webview.getURL();
+        contentsId = webview.getWebContentsId();
+    } catch (error) {
+        // Todavía no ha terminado de cargar: se reintenta en la próxima comprobación.
+        return;
+    }
+
+    const unloaded = await ipcRenderer.invoke('app:unload-webview', { contentsId });
+    if (!unloaded) {
+        // Tiene cambios sin guardar: se le da otro plazo completo antes de volver a probar.
+        lastUsedAtByApp[app.id] = Date.now();
+        return;
+    }
+
+    if (/^https?:/.test(url)) {
+        tabs[0].restoreUrl = url;
+    }
+    webview.remove();
+    updateAppSleepState(app.id);
+    refreshMemoryUsage();
+
+    // Se ha abierto justo mientras se descargaba.
+    if ($('.app-icon.active').data('id') === app.id) {
+        activateInternalTab(app.id, 'main');
+    }
 }
 
 function markAppNotified(appId) {
@@ -562,13 +589,7 @@ function markAppNotified(appId) {
 }
 
 function clearAppNotification(appId) {
-    if (!appId) {
-        return;
-    }
-
-    ipcRenderer.send('clear-app-notification', { appId });
-
-    if (!notifiedApps.has(appId)) {
+    if (!appId || !notifiedApps.has(appId)) {
         return;
     }
 
@@ -578,16 +599,6 @@ function clearAppNotification(appId) {
 
 function updateAppNotificationBadge(appId) {
     $(`.app-icon[data-id="${appId}"]`).toggleClass('has-notification', notifiedApps.has(appId));
-}
-
-function installPageNotificationBridge(webview, appId) {
-    if (!webview || typeof webview.executeJavaScript !== 'function') {
-        return;
-    }
-
-    webview.executeJavaScript(pageNotificationBridgeScript, true).catch((error) => {
-        console.warn(`[AppCenter] No se pudo instalar el bridge de notificaciones para ${appId}:`, error);
-    });
 }
 
 function titleHasUnreadIndicator(title) {
@@ -609,7 +620,8 @@ function maybeMarkAppUnreadFromTitle(appId, title) {
 function normalizeAppConfig(app) {
     return {
         ...app,
-        linkOpenMode: getAppLinkOpenMode(app)
+        linkOpenMode: getAppLinkOpenMode(app),
+        sleepWhenIdle: Boolean(app && app.sleepWhenIdle)
     };
 }
 
@@ -766,11 +778,12 @@ function activateApp(appId) {
     }
 
     document.title = `AppCenter | ${app.name}`;
+    lastUsedAtByApp[appId] = Date.now();
     clearAppNotification(appId);
 
     ensureAppTabs(app);
 
-    if (!document.querySelector(getTabSelector(appId, 'main'))) {
+    if (!document.querySelector(`.app-icon[data-id="${appId}"]`)) {
         renderDashboard();
     }
 
@@ -831,7 +844,7 @@ function createManagedWebview(app, tab, isActive = false) {
     const $webview = $('<webview>')
         .attr('data-id', app.id)
         .attr('data-tab-id', tab.id)
-        .attr('src', tab.url)
+        .attr('src', tab.restoreUrl || tab.url)
         .attr('preload', preloadPath)
         .attr('allowpopups', '');
 
@@ -839,15 +852,16 @@ function createManagedWebview(app, tab, isActive = false) {
         $webview.addClass('active');
     }
 
+    // Al despertar una app dormida se vuelve una sola vez a la página en la que estaba.
+    delete tab.restoreUrl;
     $('#webviews-container').append($webview);
+    updateAppSleepState(app.id);
 
     const wvNode = $webview[0];
     applyAudioMuteToWebview(wvNode);
 
     wvNode.addEventListener('dom-ready', () => {
        applyAudioMuteToWebview(wvNode);
-       installPageNotificationBridge(wvNode, app.id);
-       wvNode.send('set-app-id', app.id);
 
        const wvContentsId = wvNode.getWebContentsId();
        ipcRenderer.send('setup-webview-handlers', {
@@ -872,22 +886,11 @@ function createManagedWebview(app, tab, isActive = false) {
         if (event.channel === 'appcenter-alt-arrow') {
             const payload = event.args && event.args[0] ? event.args[0] : {};
             navigateAppsByDirection(payload.direction);
-            return;
-        }
-
-        if (event.channel === 'appcenter-notification') {
-            const payload = event.args && event.args[0] ? event.args[0] : {};
-            markAppNotified(payload.appId || app.id);
-            ipcRenderer.send('app-notification', {
-                ...payload,
-                appId: payload.appId || app.id
-            });
         }
     });
 
     wvNode.addEventListener('did-finish-load', () => {
         applyAudioMuteToWebview(wvNode);
-        installPageNotificationBridge(wvNode, app.id);
     });
 
     wvNode.addEventListener('page-title-updated', (event) => {
@@ -1099,7 +1102,7 @@ function renderDashboard() {
             const isActive = (activeAppId === app.id);
             const shortcutLabel = `F${enabledAppIndex + 1}`;
             const $icon = $(`
-                <div class="app-icon ${isActive ? 'active' : ''} ${notifiedApps.has(app.id) ? 'has-notification' : ''}" data-id="${app.id}" title="${escapeHtml(app.name)} (${shortcutLabel})">
+                <div class="app-icon ${isActive ? 'active' : ''} ${notifiedApps.has(app.id) ? 'has-notification' : ''}" data-id="${app.id}" data-label="${escapeHtml(app.name)} (${shortcutLabel})">
                     ${app.icon}
                 </div>
             `);
@@ -1109,7 +1112,10 @@ function renderDashboard() {
             const tabs = ensureAppTabs(app);
             const mainTab = tabs.find(tab => tab.id === 'main');
             const activeTabId = activeTabByApp[app.id] || 'main';
-            createManagedWebview(app, mainTab, isActive && activeTabId === 'main');
+            if (!app.sleepWhenIdle || isActive) {
+                createManagedWebview(app, mainTab, isActive && activeTabId === 'main');
+            }
+            updateAppSleepState(app.id);
 
             if (isActive && activeTabId !== 'main') {
                 const activeTab = tabs.find(tab => tab.id === activeTabId);
@@ -1128,15 +1134,25 @@ function renderDashboard() {
         const linkModeTitle = linkOpenMode === 'external'
             ? 'Los enlaces se abren en el navegador del sistema'
             : 'Los enlaces se abren dentro de AppCenter';
-        
+        const sleepModeIcon = app.sleepWhenIdle ? '☾' : '●';
+        const sleepModeLabel = app.sleepWhenIdle ? 'Duerme' : 'Activa';
+        const sleepModeTitle = app.sleepWhenIdle
+            ? 'Duerme sin uso: se carga al abrirla, se descarga tras 30 minutos sin usarla y no notifica mientras duerme'
+            : 'Siempre activa: sigue cargada y notifica aunque no la uses';
+
         $managedList.append(`
             <li class="managed-app-item" draggable="true" data-index="${index}">
                 <div class="managed-app-info">
                     <span style="cursor: grab;">↕️</span>
                     <span>${app.icon}</span>
                     <span>${escapeHtml(app.name)}</span>
+                    <span class="app-memory" data-id="${app.id}"></span>
                 </div>
                 <div class="app-actions">
+                    <button type="button" class="btn-toggle-sleep ${app.sleepWhenIdle ? 'sleeps' : ''}" data-id="${app.id}" title="${sleepModeTitle}">
+                        <span class="link-mode-icon">${sleepModeIcon}</span>
+                        <span class="link-mode-text">${sleepModeLabel}</span>
+                    </button>
                     <button type="button" class="btn-toggle-link-mode ${linkOpenMode}" data-id="${app.id}" title="${linkModeTitle}">
                         <span class="link-mode-icon">${linkModeIcon}</span>
                         <span class="link-mode-text">${linkModeLabel}</span>
@@ -1147,6 +1163,8 @@ function renderDashboard() {
             </li>
         `);
     });
+
+    refreshMemoryUsage();
 }
 
 function registerAutoUpdateHandlers() {
